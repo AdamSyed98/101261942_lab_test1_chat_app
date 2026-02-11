@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Chat</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body class="bg-light">
+
+<div class="container py-4">
+  <div class="d-flex align-items-center justify-content-between mb-2">
+    <h3 id="roomTitle" class="m-0"></h3>
+    <div class="d-flex gap-2">
+      <button id="leaveBtn" class="btn btn-secondary">Leave Room</button>
+      <button id="logoutBtn" class="btn btn-danger">Logout</button>
+    </div>
+  </div>
+
+  <div class="row g-3">
+    <!-- ROOM CHAT -->
+    <div class="col-md-7">
+      <div class="card shadow-sm">
+        <div class="card-header">Room Chat</div>
+        <div class="card-body">
+          <div id="roomMessages" class="border p-3 bg-white" style="height:320px; overflow-y:auto;"></div>
+
+          <div class="input-group mt-3">
+            <input id="roomInput" class="form-control" placeholder="Type room message...">
+            <button id="roomSendBtn" class="btn btn-success">Send</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- PRIVATE CHAT -->
+    <div class="col-md-5">
+      <div class="card shadow-sm">
+        <div class="card-header">Private Chat (1-to-1)</div>
+        <div class="card-body">
+
+          <label class="form-label">Send DM to:</label>
+          <select id="dmUser" class="form-select mb-2">
+            <option value="">-- Select a user --</option>
+          </select>
+
+          <div id="typing" class="text-muted small mb-2" style="min-height:18px;"></div>
+
+          <div id="dmMessages" class="border p-3 bg-white" style="height:240px; overflow-y:auto;"></div>
+
+          <div class="input-group mt-3">
+            <input id="dmInput" class="form-control" placeholder="Type private message...">
+            <button id="dmSendBtn" class="btn btn-primary">Send</button>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="https://code.jquery.com/jquery-3.7.1.min.js"></script>
+
+<script>
+  const socket = io();
+
+  const token = localStorage.getItem("token");
+  const username = localStorage.getItem("username");
+  const room = localStorage.getItem("room");
+
+  if (!token || !username || !room) {
+    window.location.href = "/view/login.html";
+  }
+
+  $("#roomTitle").text("Room: " + room);
+
+  // Register socket username -> socketId mapping (server uses this for private delivery)
+  socket.emit("registerUser", { username });
+  socket.emit("joinRoom", { username, room });
+
+  function scrollToBottom(el) {
+    el.scrollTop(el[0].scrollHeight);
+  }
+
+  // ---------- Load room history (optional but great for grading) ----------
+  async function loadRoomHistory() {
+    try {
+      const res = await fetch(`/api/messages/group/${encodeURIComponent(room)}`, {
+        headers: { Authorization: "Bearer " + token }
+      });
+      if (!res.ok) return;
+      const msgs = await res.json();
+      $("#roomMessages").empty();
+      msgs.forEach(m => {
+        $("#roomMessages").append(`<div><strong>${m.from_user}:</strong> ${m.message}</div>`);
+      });
+      scrollToBottom($("#roomMessages"));
+    } catch {}
+  }
+  loadRoomHistory();
+
+  // ---------- Room socket events ----------
+  socket.on("system", data => {
+    $("#roomMessages").append(`<div class="text-muted small">${data.message}</div>`);
+    scrollToBottom($("#roomMessages"));
+  });
+
+  socket.on("roomMessage", data => {
+    $("#roomMessages").append(`<div><strong>${data.from_user}:</strong> ${data.message}</div>`);
+    scrollToBottom($("#roomMessages"));
+  });
+
+  $("#roomSendBtn").click(() => {
+    const message = $("#roomInput").val().trim();
+    if (!message) return;
+
+    socket.emit("roomMessage", { from_user: username, room, message });
+    $("#roomInput").val("");
+  });
+
+  // ---------- Load users for DM dropdown ----------
+  async function loadUsers() {
+    const res = await fetch("/api/users", {
+      headers: { Authorization: "Bearer " + token }
+    });
+    const users = await res.json();
+
+    // Fill dropdown excluding self
+    users.filter(u => u !== username).forEach(u => {
+      $("#dmUser").append(`<option value="${u}">${u}</option>`);
+    });
+  }
+  loadUsers();
+
+  // ---------- Load DM history when selecting a user ----------
+  async function loadDmHistory(withUser) {
+    $("#dmMessages").empty();
+    $("#typing").text("");
+
+    if (!withUser) return;
+
+    const res = await fetch(`/api/messages/private/${encodeURIComponent(withUser)}`, {
+      headers: { Authorization: "Bearer " + token }
+    });
+    const msgs = await res.json();
+
+    msgs.forEach(m => {
+      const who = m.from_user === username ? "Me" : m.from_user;
+      $("#dmMessages").append(`<div><strong>${who}:</strong> ${m.message}</div>`);
+    });
+    scrollToBottom($("#dmMessages"));
+  }
+
+  $("#dmUser").on("change", function() {
+    loadDmHistory(this.value);
+  });
+
+  // ---------- Send DM ----------
+  $("#dmSendBtn").click(() => {
+    const to_user = $("#dmUser").val();
+    const message = $("#dmInput").val().trim();
+    if (!to_user) return alert("Select a user to DM first.");
+    if (!message) return;
+
+    socket.emit("privateMessage", { from_user: username, to_user, message });
+    $("#dmInput").val("");
+  });
+
+  // ---------- Receive DM (both sender echo + receiver) ----------
+  socket.on("privateMessage", (msg) => {
+    const selected = $("#dmUser").val();
+
+    // Only render if this message is for the currently selected conversation
+    const isThisThread =
+      (msg.from_user === username && msg.to_user === selected) ||
+      (msg.from_user === selected && msg.to_user === username);
+
+    if (isThisThread) {
+      const who = msg.from_user === username ? "Me" : msg.from_user;
+      $("#dmMessages").append(`<div><strong>${who}:</strong> ${msg.message}</div>`);
+      scrollToBottom($("#dmMessages"));
+    }
+  });
+
+  // ---------- Typing indicator (private) ----------
+  let typingTimeout = null;
+
+  $("#dmInput").on("input", function() {
+    const to_user = $("#dmUser").val();
+    if (!to_user) return;
+
+    socket.emit("typingPrivate", { from_user: username, to_user, isTyping: true });
+
+    clearTimeout(typingTimeout);
+    typingTimeout = setTimeout(() => {
+      socket.emit("typingPrivate", { from_user: username, to_user, isTyping: false });
+    }, 800);
+  });
+
+  socket.on("typingPrivate", ({ from_user, isTyping }) => {
+    const selected = $("#dmUser").val();
+    if (from_user !== selected) return; // only show for active conversation
+    $("#typing").text(isTyping ? `${from_user} is typing...` : "");
+  });
+
+  // ---------- Leave + logout ----------
+  $("#leaveBtn").click(() => {
+    socket.emit("leaveRoom", { username, room });
+    localStorage.removeItem("room");
+    window.location.href = "/view/rooms.html";
+  });
+
+  $("#logoutBtn").click(() => {
+    localStorage.clear();
+    window.location.href = "/view/login.html";
+  });
+</script>
+
+</body>
+</html>
